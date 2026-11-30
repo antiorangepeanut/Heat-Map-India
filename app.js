@@ -484,7 +484,21 @@
     if (!state.filterSheetId && state.active) state.filterSheetId = state.active.id;
     if (state.filterSheetId) filtS.value = state.filterSheetId;
 
+    syncPivotSel();
     showSlicers();
+  }
+
+  function syncPivotSel() {
+    const sel = $('#pivotSel'); sel.innerHTML = '';
+    const off = mk('option', '', 'Off (no grouping)'); off.value = ''; sel.append(off);
+    state.datasets.forEach(d => d.cols.forEach(c => {
+      if (c === d.pinCol) return;
+      const o = mk('option', '', (multi() ? d.name + ' · ' : '') + c);
+      o.value = d.id + '|' + c; sel.append(o);
+    }));
+    const pd = dsById(state.pivotSheet);
+    if (!pd || !pd.cols.includes(state.pivotCol) || state.pivotCol === pd.pinCol) { state.pivotSheet = null; state.pivotCol = null; }
+    sel.value = state.pivotSheet ? state.pivotSheet + '|' + state.pivotCol : '';
   }
 
   function ingestSheets(sheets) {
@@ -502,13 +516,13 @@
     state.active = ds.find(d => d.matched > 0) || ds[0];
     state.filterSheetId = state.active.id;
 
-    state.pivotSheet = ds[0].id;
+    // Auto-pick a primary (grouping) column only when one clearly looks like it; otherwise leave it off.
+    state.pivotSheet = null;
     state.pivotCol = null;
     for (const d of ds) {
-      const pColMatch = d.cols.find(c => /primary|store|dealer|shop|name/i.test(c));
+      const pColMatch = d.cols.find(c => c !== d.pinCol && /primary|store|dealer|shop|name/i.test(c));
       if (pColMatch) { state.pivotSheet = d.id; state.pivotCol = pColMatch; break; }
     }
-    if (!state.pivotCol && ds[0].cols.length) state.pivotCol = ds[0].cols[0];
 
     autoLayers(); state.needFit = true;
     syncDataControls(); showSlicers(); renderLayerUI(); renderInfoUI();
@@ -1157,6 +1171,12 @@
     state.active = dsById(+e.target.value); state.activeTouched = true;
     syncDataControls(); showSlicers(); renderInfoUI();
   };
+  $('#pivotSel').onchange = e => {
+    const v = e.target.value, i = v.indexOf('|');
+    if (i < 0) { state.pivotSheet = null; state.pivotCol = null; }
+    else { state.pivotSheet = +v.slice(0, i); state.pivotCol = v.slice(i + 1); }
+    refreshCard();
+  };
   $('#filterSheetSel').onchange = e => {
     state.filterSheetId = +e.target.value;
     showSlicers();
@@ -1166,7 +1186,7 @@
     d.pinManual = true;
     setPinCol(d, e.target.value); analyze(d);
     if (d.slicerEl) { d.slicerEl.remove(); d.slicerEl = null; }
-    showSlicers(); renderLayerUI(); renderInfoUI(); refreshData();
+    syncPivotSel(); showSlicers(); renderLayerUI(); renderInfoUI(); refreshData();
   };
 
   $('#radius').addEventListener('input', e => { $('#oRadius').textContent = (+e.target.value) + ' km'; scheduleRender(); });
