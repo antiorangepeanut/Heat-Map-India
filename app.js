@@ -493,7 +493,7 @@
   }
 
   function syncPivotSel() {
-    const sel = $('#pivotSel'); sel.innerHTML = '';
+    const sel = $('#pivotSel'); if (!sel) return; sel.innerHTML = '';
     const off = mk('option', '', 'Off (no grouping)'); off.value = ''; sel.append(off);
     state.datasets.forEach(d => d.cols.forEach(c => {
       if (c === d.pinCol) return;
@@ -1175,7 +1175,7 @@
     state.active = dsById(+e.target.value); state.activeTouched = true;
     syncDataControls(); showSlicers(); renderInfoUI();
   };
-  $('#pivotSel').onchange = e => {
+  if ($('#pivotSel')) $('#pivotSel').onchange = e => {
     const v = e.target.value, i = v.indexOf('|');
     if (i < 0) { state.pivotSheet = null; state.pivotCol = null; }
     else { state.pivotSheet = +v.slice(0, i); state.pivotCol = v.slice(i + 1); }
