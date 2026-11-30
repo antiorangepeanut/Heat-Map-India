@@ -1,6 +1,10 @@
 // app.js
 (function () {
-  const $ = s => document.querySelector(s);
+  const $ = s => {
+    const el = document.querySelector(s);
+    if (!el) throw new Error('Page element ' + s + ' is missing; index.html and app.js are out of sync (hard-refresh with Ctrl+F5 or re-upload both files).');
+    return el;
+  };
   const $$ = s => document.querySelectorAll(s);
   const CFG = window.HEATMAP_CONFIG || {};
   const state = {
