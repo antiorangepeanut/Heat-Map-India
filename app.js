@@ -15,8 +15,12 @@
     layersTouched: false, activeTouched: false, needFit: false,
     pivotSheet: null, pivotCol: null, filterSheetId: null,
     mapOk: false, lookupOk: false,
-    stampCanvas: null, stampRadius: 0
+    stampCanvas: null, stampRadius: 0,
+    ver: 0, lastKey: ''
   };
+  // Web-Mercator "world" coordinates (0..256), computed once per point so each frame is plain arithmetic.
+  const mercX = lng => (lng + 180) / 360 * 256;
+  const mercY = lat => { const s = Math.sin(lat * Math.PI / 180); return 128 - 256 * Math.log((1 + s) / (1 - s)) / (4 * Math.PI); };
   const nf = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 });
   const nf1 = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 1 });
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -233,6 +237,7 @@
       mapDiv.appendChild(cv); state.canvas = cv;
 
       ['bounds_changed', 'zoom_changed', 'idle'].forEach(e => state.map.addListener(e, scheduleRender));
+      state.map.addListener('idle', () => saveSettingsSoon());
       state.map.addListener('click', onMapClick);
       mapDiv.addEventListener('mousemove', onMouseMove);
 
@@ -241,15 +246,16 @@
     state.mapOk = true;
     setStatus('#mapStatus', 'Map ready.', 'ok');
     updateSetupPill();
+    applyRestoreView();
     if (state.needFit && state.points.length) { state.needFit = false; fitToData(); }
-    render();
+    state.ver++; render();
   }
 
   function applyBasemap() {
     if (!state.map) return;
     const v = $('#basemap').value;
     state.map.setOptions({ mapTypeId: (v === 'gray' || v === 'dark') ? 'roadmap' : v, styles: STYLES[v] || null });
-    render();
+    state.ver++; render();
   }
 
   function buildLookup(rows) {
@@ -324,6 +330,8 @@
 
   function analyze(d) {
     d.filters = {}; d.numCols = []; d.colType = {};
+    const blank = () => [{ a: '', b: '' }];
+    if (d.pinCol) d.filters[d.pinCol] = { type: 'pin', ranges: blank(), conds: [], tag: 'pincodes' };
     for (const col of d.cols) {
       if (col === d.pinCol) continue;
       const info = profile(d, col); if (!info) continue;
@@ -331,19 +339,44 @@
       d.colType[col] = info.numeric ? 'num' : (info.type === 'date' ? 'date' : 'cat');
       let f;
       if (info.type === 'cat') f = { type: 'cat', all: info.all, sel: new Set(info.all) };
-      else if (info.type === 'num') f = { type: 'num', min: info.min, max: info.max, lo: info.min, hi: info.max };
-      else if (info.type === 'date') { f = { type: 'date', lo: sod(info.min), hi: eod(info.max), dmin: info.min, dmax: info.max }; f.lo0 = f.lo; f.hi0 = f.hi; }
-      else f = { type: 'text', q: '' };
-      f.tag = { cat: 'list', num: 'range', date: 'dates', text: 'text' }[info.type];
+      else if (info.type === 'num') f = { type: 'num', min: info.min, max: info.max, ranges: blank(), conds: [] };
+      else if (info.type === 'date') f = { type: 'date', dmin: info.min, dmax: info.max, ranges: blank(), conds: [] };
+      else f = { type: 'text', ranges: blank(), conds: [] };
+      f.tag = { cat: 'list', num: 'ranges', date: 'dates', text: 'text' }[info.type];
       d.filters[col] = f;
     }
   }
 
+  // Turns the typed range/term rows of a filter into conditions. A row matches when any one condition matches (OR).
+  function compileConds(f) {
+    const out = [];
+    for (const r of f.ranges) {
+      const a = String(r.a || '').trim(), b = String(r.b || '').trim();
+      if (f.type === 'text') { if (a) out.push(a.toLowerCase()); continue; }
+      if (!a && !b) continue;
+      if (f.type === 'num') {
+        const lo = a === '' ? -Infinity : parseFloat(a), hi = b === '' ? Infinity : parseFloat(b);
+        if (isNaN(lo) || isNaN(hi)) continue;
+        out.push({ lo: Math.min(lo, hi), hi: Math.max(lo, hi) });
+      } else if (f.type === 'date') {
+        const lo = a ? new Date(a + 'T00:00:00').getTime() : -Infinity;
+        const hi = b ? new Date(b + 'T23:59:59.999').getTime() : Infinity;
+        if (isNaN(lo) || isNaN(hi)) continue;
+        out.push({ lo: Math.min(lo, hi), hi: Math.max(lo, hi) });
+      } else if (f.type === 'pin') {
+        let da = a.replace(/\D/g, '').slice(0, 6), db = b.replace(/\D/g, '').slice(0, 6);
+        if (da && !db) { out.push({ prefix: da }); continue; }
+        if (!da && !db) continue;
+        if (da && db && +da.padEnd(6, '0') > +db.padEnd(6, '0')) [da, db] = [db, da];
+        out.push({ lo: da ? +da.padEnd(6, '0') : 0, hi: db ? +db.padEnd(6, '9') : 999999 });
+      }
+    }
+    f.conds = out;
+  }
+
   function isActive(f) {
     if (f.type === 'cat') return f.sel.size < f.all.length;
-    if (f.type === 'num') return f.lo > f.min || f.hi < f.max;
-    if (f.type === 'date') return f.lo !== f.lo0 || f.hi !== f.hi0;
-    if (f.type === 'text') return f.q !== '';
+    if (f.conds) return f.conds.length > 0;
     return false;
   }
 
@@ -384,6 +417,55 @@
     upd();
   }
 
+  // Several ranges (or text terms) per column; a row passes if it matches ANY of them.
+  function buildRanges(f, body) {
+    body.innerHTML = '';
+    const isText = f.type === 'text';
+    if (f.type === 'pin') body.append(mk('p', 'help', 'Pincode alone = exact or prefix match (e.g. 110001, or 110 for all 110xxx). Both boxes = range (e.g. 110001 to 110099).'));
+    const list = mk('div', 'rlist');
+    const addBtn = mk('button', 'radd', isText ? '+ Add another term' : '+ Add another range');
+    addBtn.type = 'button';
+    body.append(list, addBtn);
+    body.append(mk('p', 'help', isText ? 'Rows containing any of these terms are kept.' : 'Rows matching any of these ranges are kept.'));
+
+    const changed = () => { compileConds(f); refreshData(); };
+    const mkInput = (key, r, ph) => {
+      const inp = mk('input');
+      if (f.type === 'num') { inp.type = 'number'; inp.step = 'any'; }
+      else if (f.type === 'date') { inp.type = 'date'; inp.min = fmtDate(f.dmin); inp.max = fmtDate(f.dmax); }
+      else if (f.type === 'pin') { inp.type = 'text'; inp.inputMode = 'numeric'; inp.maxLength = 6; }
+      else inp.type = 'search';
+      if (ph) inp.placeholder = ph;
+      inp.value = r[key];
+      inp.oninput = () => { r[key] = inp.value; changed(); };
+      return inp;
+    };
+    const draw = () => {
+      list.innerHTML = '';
+      f.ranges.forEach((r, i) => {
+        const row = mk('div', isText ? 'range t' : 'range x');
+        let pa = '', pb = '';
+        if (f.type === 'num') { pa = 'min ' + nf.format(f.min); pb = 'max ' + nf.format(f.max); }
+        else if (f.type === 'pin') { pa = 'From / prefix'; pb = 'To (optional)'; }
+        if (isText) row.append(mkInput('a', r, 'Contains text…'));
+        else row.append(mkInput('a', r, pa), mk('span', '', 'to'), mkInput('b', r, pb));
+        const x = mk('button', '', '×'); x.type = 'button'; x.title = 'Remove';
+        x.onclick = () => {
+          f.ranges.splice(i, 1);
+          if (!f.ranges.length) f.ranges.push({ a: '', b: '' });
+          draw(); changed();
+        };
+        row.append(x);
+        list.append(row);
+      });
+    };
+    addBtn.onclick = () => {
+      f.ranges.push({ a: '', b: '' }); draw();
+      const ins = list.querySelectorAll('input'); if (ins.length) ins[isText ? ins.length - 1 : ins.length - 2].focus();
+    };
+    draw();
+  }
+
   function buildSlicerUI(d) {
     if (d.slicerEl) d.slicerEl.remove();
     const wrap = mk('div'); d.slicerEl = wrap;
@@ -396,24 +478,8 @@
       sum.append(mk('span', '', col), mk('small', '', f.tag));
       const body = mk('div', 'body');
       det.append(sum, body);
-      if (f.type === 'cat') {
-        buildCat(f, body);
-      } else if (f.type === 'num') {
-        body.innerHTML = '<div class="range"><input type="number" step="any" class="a"><span>to</span><input type="number" step="any" class="b"></div>';
-        const a = body.querySelector('.a'), b = body.querySelector('.b');
-        a.value = f.lo; b.value = f.hi;
-        a.oninput = () => { const v = parseFloat(a.value); f.lo = isNaN(v) ? f.min : v; refreshData(); };
-        b.oninput = () => { const v = parseFloat(b.value); f.hi = isNaN(v) ? f.max : v; refreshData(); };
-      } else if (f.type === 'date') {
-        body.innerHTML = '<div class="range"><input type="date" class="a"><span>to</span><input type="date" class="b"></div>';
-        const a = body.querySelector('.a'), b = body.querySelector('.b');
-        a.value = fmtDate(f.dmin); b.value = fmtDate(f.dmax);
-        a.oninput = () => { f.lo = a.value ? new Date(a.value + 'T00:00:00').getTime() : f.lo0; refreshData(); };
-        b.oninput = () => { f.hi = b.value ? new Date(b.value + 'T23:59:59').getTime() : f.hi0; refreshData(); };
-      } else {
-        body.innerHTML = '<input type="search" placeholder="Contains text…">';
-        body.querySelector('input').oninput = e => { f.q = e.target.value.trim().toLowerCase(); refreshData(); };
-      }
+      if (f.type === 'cat') buildCat(f, body);
+      else buildRanges(f, body);
       f.el = det; det.classList.toggle('on', isActive(f));
       wrap.append(det);
     }
@@ -496,12 +562,11 @@
     const sel = $('#pivotSel'); if (!sel) return; sel.innerHTML = '';
     const off = mk('option', '', 'Off (no grouping)'); off.value = ''; sel.append(off);
     state.datasets.forEach(d => d.cols.forEach(c => {
-      if (c === d.pinCol) return;
-      const o = mk('option', '', (multi() ? d.name + ' · ' : '') + c);
+      const o = mk('option', '', (multi() ? d.name + ' · ' : '') + c + (c === d.pinCol ? ' (pincode)' : ''));
       o.value = d.id + '|' + c; sel.append(o);
     }));
     const pd = dsById(state.pivotSheet);
-    if (!pd || !pd.cols.includes(state.pivotCol) || state.pivotCol === pd.pinCol) { state.pivotSheet = null; state.pivotCol = null; }
+    if (!pd || !pd.cols.includes(state.pivotCol)) { state.pivotSheet = null; state.pivotCol = null; }
     sel.value = state.pivotSheet ? state.pivotSheet + '|' + state.pivotCol : '';
   }
 
@@ -537,8 +602,20 @@
 
   async function loadData(file) {
     setStatus('#dataStatus', 'Reading ' + file.name + '…');
-    try { ingestSheets(sheetsFromBuffer(await readBuffer(file))); }
-    catch (e) { setStatus('#dataStatus', 'Could not read file: ' + e.message, 'err'); }
+    let buf;
+    try { buf = await readBuffer(file); ingestSheets(sheetsFromBuffer(buf)); }
+    catch (e) { setStatus('#dataStatus', 'Could not read file: ' + e.message, 'err'); return; }
+    // Remember this file so the page reopens with it next time.
+    session.fileName = file.name;
+    try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+    try {
+      await idb.set('file', { name: file.name, size: file.size, savedAt: Date.now(), buf });
+      $('#clearSession').style.display = '';
+    } catch (e) {
+      console.warn('Could not save file for next visit:', e);
+      setStatus('#dataStatus', 'Loaded, but this browser could not save the file for next time.', 'err');
+    }
+    saveSettings();
   }
 
   let layerSeq = 0;
@@ -809,10 +886,16 @@
     const tests = [];
     for (const [col, f] of Object.entries(d.filters)) {
       if (!isActive(f)) continue;
+      const cs = f.conds;
       if (f.type === 'cat') tests.push(r => f.sel.has(keyOf(r[col])));
-      else if (f.type === 'num') tests.push(r => { const v = r[col]; return typeof v === 'number' && v >= f.lo && v <= f.hi; });
-      else if (f.type === 'date') tests.push(r => { const v = r[col]; if (!(v instanceof Date)) return false; const t = v.getTime(); return t >= f.lo && t <= f.hi; });
-      else if (f.type === 'text') tests.push(r => String(r[col] == null ? '' : r[col]).toLowerCase().includes(f.q));
+      else if (f.type === 'pin') tests.push((r, i) => {
+        const p = d.pins[i]; if (!p) return false;
+        const n = +p;
+        return cs.some(c => c.prefix ? p.startsWith(c.prefix) : n >= c.lo && n <= c.hi);
+      });
+      else if (f.type === 'num') tests.push(r => { const v = r[col]; return typeof v === 'number' && cs.some(c => v >= c.lo && v <= c.hi); });
+      else if (f.type === 'date') tests.push(r => { const v = r[col]; if (!(v instanceof Date)) return false; const t = v.getTime(); return cs.some(c => t >= c.lo && t <= c.hi); });
+      else if (f.type === 'text') tests.push(r => { const s = String(r[col] == null ? '' : r[col]).toLowerCase(); return cs.some(q => s.includes(q)); });
     }
     return tests;
   }
@@ -825,7 +908,7 @@
       for (let i = 0; i < d.rows.length; i++) {
         const r = d.rows[i];
         let ok = true;
-        for (let k = 0; k < tests.length; k++) { if (!tests[k](r)) { ok = false; break; } }
+        for (let k = 0; k < tests.length; k++) { if (!tests[k](r, i)) { ok = false; break; } }
         if (!ok) continue;
         kept++;
         const p = d.pins[i];
@@ -868,7 +951,7 @@
       const d = dsOf(L);
       if (d) d.groups.forEach((o, pin) => {
         const v = layerCalc(L, o.idx);
-        if (v > 0) { pts.push({ pin, lat: o.lat, lng: o.lng, q: v }); if (v > mx) mx = v; if (v < mn) mn = v; }
+        if (v > 0) { pts.push({ pin, lat: o.lat, lng: o.lng, wx: mercX(o.lng), wy: mercY(o.lat), q: v }); if (v > mx) mx = v; if (v < mn) mn = v; }
       });
       L.pts = pts; L.min = pts.length ? mn : 0; L.max = mx;
     }
@@ -915,29 +998,34 @@
     return state.stampCanvas;
   }
 
-  function heatCanvas(L, rp, w, h, op, toPx) {
+  // The glow is a smooth blur, so when the radius is large (zoomed in) it is rendered on a smaller
+  // off-screen canvas and scaled up. This keeps the per-pixel colouring pass cheap at every zoom.
+  function heatCanvas(L, rp, w, h, op, T) {
+    const s = clamp(32 / rp, 0.25, 1);
+    const ow = Math.max(1, Math.ceil(w * s)), oh = Math.max(1, Math.ceil(h * s));
     if (!L._offCanvas) L._offCanvas = document.createElement('canvas');
     const off = L._offCanvas;
-    if (off.width !== w) off.width = w;
-    if (off.height !== h) off.height = h;
+    if (off.width !== ow) off.width = ow;
+    if (off.height !== oh) off.height = oh;
     const x = off.getContext('2d', { willReadFrequently: true });
     x.globalCompositeOperation = 'source-over';
     x.fillStyle = '#000';
-    x.fillRect(0, 0, w, h);
+    x.fillRect(0, 0, ow, oh);
     x.globalCompositeOperation = L.ovl === 'sum' ? 'lighter' : 'lighten';
 
-    const stamp = getStamp(), diam = rp * 2;
+    const stamp = getStamp(), r = rp * s, diam = r * 2;
+    const ax = T.sx * s, bx = T.ox * s, ay = T.sy * s, by = T.oy * s;
     for (const d of L.pts) {
-      const p = toPx(d); if (!p) continue;
-      if (p.x < -rp || p.x > w + rp || p.y < -rp || p.y > h + rp) continue;
+      const px = d.wx * ax + bx, py = d.wy * ay + by;
+      if (px < -r || px > ow + r || py < -r || py > oh + r) continue;
       const intensity = clamp(norm(d.q, L.scale, L.max), 0, 1);
       if (intensity <= 0) continue;
       x.globalAlpha = intensity;
-      x.drawImage(stamp, p.x - rp, p.y - rp, diam, diam);
+      x.drawImage(stamp, px - r, py - r, diam, diam);
     }
     x.globalAlpha = 1;
 
-    const img = x.getImageData(0, 0, w, h), px = img.data, lut = RAMPS[L.ramp].lut;
+    const img = x.getImageData(0, 0, ow, oh), px = img.data, lut = RAMPS[L.ramp].lut;
     for (let i = 0; i < px.length; i += 4) {
       const j = px[i] * 4;
       if (j === 0) { px[i + 3] = 0; continue; }
@@ -945,56 +1033,100 @@
     }
     x.globalCompositeOperation = 'source-over';
     x.putImageData(img, 0, 0);
-    return off;
+    return { canvas: off, dw: ow / s, dh: oh / s };
   }
 
-  function shapePath(ctx, shape, x, y, r) {
-    ctx.beginPath();
+  // Adds one shape as a sub-path, so a whole layer can be filled/stroked in a single call.
+  function addShape(ctx, shape, x, y, r) {
     if (shape === 'square') ctx.rect(x - r, y - r, 2 * r, 2 * r);
     else if (shape === 'diamond') { const k = r * 1.3; ctx.moveTo(x, y - k); ctx.lineTo(x + k, y); ctx.lineTo(x, y + k); ctx.lineTo(x - k, y); ctx.closePath(); }
     else if (shape === 'triangle') { ctx.moveTo(x, y - r * 1.25); ctx.lineTo(x + r * 1.15, y + r * 0.95); ctx.lineTo(x - r * 1.15, y + r * 0.95); ctx.closePath(); }
-    else ctx.arc(x, y, r, 0, 6.2832);
+    else { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, 6.2832); }
   }
 
-  function drawDots(ctx, L, toPx) {
-    const ramp = RAMPS[L.ramp];
-    for (const d of L.pts) {
-      const p = toPx(d); if (!p) continue;
-      if (p.x < -20 || p.x > ctx.canvas.width + 20 || p.y < -20 || p.y > ctx.canvas.height + 20) continue;
-      let r;
-      if (L.heat === false) {
-        r = 6;
-        shapePath(ctx, L.shape, p.x, p.y, r);
-        if (L.dots === 'ring') {
-          ctx.lineWidth = 3.5; ctx.strokeStyle = 'rgba(0,0,0,0.8)'; ctx.stroke();
-          ctx.lineWidth = 2; ctx.strokeStyle = '#eab308'; ctx.stroke();
-        } else {
-          ctx.fillStyle = '#eab308'; ctx.fill();
-          ctx.lineWidth = 1.5; ctx.strokeStyle = '#000'; ctx.stroke();
-        }
-      } else if (L.dots === 'ring') {
-        r = 3 + 9 * Math.sqrt(clamp(d.q / L.max, 0, 1));
-        shapePath(ctx, L.shape, p.x, p.y, r);
+  function drawDots(ctx, L, T, w, h) {
+    const ramp = RAMPS[L.ramp], hits = state.hits, shape = L.shape;
+    const each = fn => {
+      for (const d of L.pts) {
+        const x = d.wx * T.sx + T.ox, y = d.wy * T.sy + T.oy;
+        if (x < -20 || x > w + 20 || y < -20 || y > h + 20) continue;
+        fn(d, x, y);
+      }
+    };
+
+    if (L.heat === false || L.dots === 'ring') {
+      // Same colours for every dot of the layer: build one path, stroke/fill it once.
+      ctx.beginPath();
+      each((d, x, y) => {
+        const r = L.heat === false ? 6 : 3 + 9 * Math.sqrt(clamp(d.q / L.max, 0, 1));
+        addShape(ctx, shape, x, y, r);
+        hits.push({ x, y, r: Math.max(r + 2, 7), pin: d.pin });
+      });
+      if (L.heat === false && L.dots !== 'ring') {
+        ctx.fillStyle = '#eab308'; ctx.fill();
+        ctx.lineWidth = 1.5; ctx.strokeStyle = '#000'; ctx.stroke();
+      } else if (L.heat === false) {
+        ctx.lineWidth = 3.5; ctx.strokeStyle = 'rgba(0,0,0,0.8)'; ctx.stroke();
+        ctx.lineWidth = 2; ctx.strokeStyle = '#eab308'; ctx.stroke();
+      } else {
         ctx.lineWidth = 3.4; ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.stroke();
         ctx.lineWidth = 1.8; ctx.strokeStyle = 'rgb(' + ramp.accent.join(',') + ')'; ctx.stroke();
-      } else {
-        r = 5;
-        const j = Math.round(255 * clamp(norm(d.q, L.scale, L.max), 0, 1)) * 4;
-        shapePath(ctx, L.shape, p.x, p.y, r);
-        ctx.fillStyle = 'rgb(' + ramp.lut[j] + ',' + ramp.lut[j + 1] + ',' + ramp.lut[j + 2] + ')';
-        ctx.fill();
-        ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(15,17,21,.9)'; ctx.stroke();
       }
-      state.hits.push({ x: p.x, y: p.y, r: Math.max(r + 2, 7), pin: d.pin });
+      return;
+    }
+
+    // Solid dots coloured by value: group by colour (low values first, so high values sit on top).
+    const buckets = [];
+    each((d, x, y) => {
+      const k = Math.round(255 * clamp(norm(d.q, L.scale, L.max), 0, 1));
+      (buckets[k] || (buckets[k] = [])).push(x, y, d.pin);
+    });
+    ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(15,17,21,.9)';
+    for (let k = 0; k < buckets.length; k++) {
+      const b = buckets[k]; if (!b) continue;
+      const j = k * 4;
+      ctx.beginPath();
+      for (let i = 0; i < b.length; i += 3) {
+        addShape(ctx, shape, b[i], b[i + 1], 5);
+        hits.push({ x: b[i], y: b[i + 1], r: 7, pin: b[i + 2] });
+      }
+      ctx.fillStyle = 'rgb(' + ramp.lut[j] + ',' + ramp.lut[j + 1] + ',' + ramp.lut[j + 2] + ')';
+      ctx.fill(); ctx.stroke();
     }
   }
 
+  // Call when anything other than the map view changes what should be drawn.
+  function invalidate() { state.ver++; scheduleRender(); }
+
+  // Two reference points inside India give the linear world -> screen-pixel mapping for this frame,
+  // replacing one Google projection call per pincode with simple arithmetic.
+  const REF_A = { lat: 8, lng: 68 }, REF_B = { lat: 36, lng: 97 };
+  function viewTransform(proj) {
+    if (!state.refA) {
+      state.refA = new google.maps.LatLng(REF_A.lat, REF_A.lng);
+      state.refB = new google.maps.LatLng(REF_B.lat, REF_B.lng);
+    }
+    const a = proj.fromLatLngToContainerPixel(state.refA), b = proj.fromLatLngToContainerPixel(state.refB);
+    if (!a || !b) return null;
+    const ax = mercX(REF_A.lng), ay = mercY(REF_A.lat), bx = mercX(REF_B.lng), by = mercY(REF_B.lat);
+    const sx = (b.x - a.x) / (bx - ax), sy = (b.y - a.y) / (by - ay);
+    if (!isFinite(sx) || !isFinite(sy) || !sx || !sy) return null;
+    return { sx, ox: a.x - ax * sx, sy, oy: a.y - ay * sy };
+  }
+
   function render() {
-    state.hits = [];
     if (!state.map || !state.ov || !state.canvas) return;
     const proj = state.ov.getProjection(); if (!proj) return;
     const div = state.map.getDiv(), w = div.clientWidth, h = div.clientHeight;
     if (!w || !h) return;
+    const T = viewTransform(proj); if (!T) return;
+
+    // Several map events fire for the same view (bounds_changed, idle, draw); skip repeat work.
+    const key = [w, h, T.sx, T.ox, T.sy, T.oy, state.ver].join('|');
+    if (key === state.lastKey) return;
+    state.lastKey = key;
+
+    state.hits = [];
     const cv = state.canvas;
     if (cv.width !== w) cv.width = w;
     if (cv.height !== h) cv.height = h;
@@ -1003,28 +1135,20 @@
 
     const km = +$('#radius').value, op = +$('#opacity').value;
     const c = state.map.getCenter(), lat = c ? c.lat() : 19.076;
-    const mpp = 156543.03392 * Math.cos(lat * Math.PI / 180) / Math.pow(2, state.map.getZoom());
+    const mpp = 156543.03392 * Math.cos(lat * Math.PI / 180) / Math.abs(T.sx);
     const rp = Math.max(6, km * 1000 / mpp);
-
-    const cache = new Map();
-    const toPx = d => {
-      let p = cache.get(d.pin);
-      if (p === undefined) {
-        let ll = state.latLngCache.get(d.pin);
-        if (!ll) { ll = new google.maps.LatLng(d.lat, d.lng); state.latLngCache.set(d.pin, ll); }
-        p = proj.fromLatLngToContainerPixel(ll) || null;
-        cache.set(d.pin, p);
-      }
-      return p;
-    };
 
     const mapType = $('#basemap').value;
     ctx.globalCompositeOperation = (mapType === 'dark' || mapType === 'gray' || mapType === 'satellite') ? 'screen' : 'multiply';
     const order = state.layers.filter(L => L.visible && L.pts.length).reverse();
-    order.forEach(L => { if (L.heat !== false) ctx.drawImage(heatCanvas(L, rp, w, h, op, toPx), 0, 0); });
+    order.forEach(L => {
+      if (L.heat === false) return;
+      const hc = heatCanvas(L, rp, w, h, op, T);
+      ctx.drawImage(hc.canvas, 0, 0, hc.dw, hc.dh);
+    });
 
     ctx.globalCompositeOperation = 'source-over';
-    order.forEach(L => { if (L.dots !== 'off') drawDots(ctx, L, toPx); });
+    order.forEach(L => { if (L.dots !== 'off') drawDots(ctx, L, T, w, h); });
   }
 
   function fitToData() {
@@ -1052,12 +1176,12 @@
     }
   }
 
-  function restyle() { paintLegend(); scheduleRender(); }
+  function restyle() { paintLegend(); invalidate(); }
 
   const refreshData = debounce(() => {
     groupRows(); buildLayerData(); paintLayerNotes(); paintLegend(); refreshCard();
     if (state.needFit && state.map && state.points.length) { state.needFit = false; fitToData(); }
-    scheduleRender();
+    invalidate();
   }, 90);
 
   state.layers = [newLayer()];
@@ -1193,8 +1317,8 @@
     syncPivotSel(); showSlicers(); renderLayerUI(); renderInfoUI(); refreshData();
   };
 
-  $('#radius').addEventListener('input', e => { $('#oRadius').textContent = (+e.target.value) + ' km'; scheduleRender(); });
-  $('#opacity').addEventListener('input', e => { $('#oOpacity').textContent = e.target.value; scheduleRender(); });
+  $('#radius').addEventListener('input', e => { $('#oRadius').textContent = (+e.target.value) + ' km'; invalidate(); });
+  $('#opacity').addEventListener('input', e => { $('#oOpacity').textContent = e.target.value; invalidate(); });
   $('#basemap').onchange = applyBasemap;
   $('#cardX').onclick = closeCard;
   $('#zoomData').onclick = fitToData;
@@ -1213,6 +1337,194 @@
     a.download = 'unmatched_pincodes.csv'; a.click();
   };
 
+  // ---------- Saved session: reopen where you left off ----------
+  // The uploaded file is kept in IndexedDB (large, stays in this browser only);
+  // settings (filters, layers, map view, tab…) are kept in localStorage.
+  const SESSION_KEY = 'pincodeHeatmap.session.v1';
+  const session = { ready: false, fileName: null };
+
+  const idb = (() => {
+    let dbp = null;
+    const open = () => dbp || (dbp = new Promise((res, rej) => {
+      if (!window.indexedDB) return rej(new Error('IndexedDB not available'));
+      const r = indexedDB.open('pincode-heatmap', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    }));
+    const run = (mode, fn) => open().then(db => new Promise((res, rej) => {
+      const t = db.transaction('kv', mode), q = fn(t.objectStore('kv'));
+      t.oncomplete = () => res(q && q.result);
+      t.onerror = t.onabort = () => rej(t.error);
+    }));
+    return {
+      get: k => run('readonly', s => s.get(k)),
+      set: (k, v) => run('readwrite', s => s.put(v, k)),
+      del: k => run('readwrite', s => s.delete(k))
+    };
+  })();
+
+  function readSettings() {
+    try { return JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch (e) { return null; }
+  }
+
+  function snapshot() {
+    const nameOf = id => { const d = dsById(id); return d ? d.name : null; };
+    const prev = readSettings() || {};
+    const filters = d => {
+      const out = {};
+      for (const [col, f] of Object.entries(d.filters)) {
+        if (f.type === 'cat') { if (isActive(f)) out[col] = { type: 'cat', off: f.all.filter(v => !f.sel.has(v)) }; }
+        else if (f.ranges && f.ranges.some(r => r.a !== '' || r.b !== '')) out[col] = { type: f.type, ranges: f.ranges.map(r => ({ a: r.a, b: r.b })) };
+      }
+      return out;
+    };
+    let view = prev.fileName === session.fileName ? prev.view : null;
+    if (state.map && state.map.getCenter()) {
+      const c = state.map.getCenter();
+      view = { lat: c.lat(), lng: c.lng(), zoom: state.map.getZoom() };
+    }
+    const tabBtn = document.querySelector('.tab-btn.active');
+    return {
+      v: 1, savedAt: Date.now(), fileName: session.fileName,
+      activeName: state.active ? state.active.name : null,
+      filterSheetName: nameOf(state.filterSheetId),
+      pivot: state.pivotSheet ? { sheet: nameOf(state.pivotSheet), col: state.pivotCol } : null,
+      datasets: state.datasets.map(d => ({
+        name: d.name, pinCol: d.pinCol, pinManual: !!d.pinManual,
+        infoFields: d.infoFields.map(f => ({ col: f.col, agg: f.agg })),
+        filters: filters(d)
+      })),
+      layers: state.layers.map(L => ({
+        dsName: nameOf(L.ds), measure: L.measure, agg: L.agg, ramp: L.ramp, shape: L.shape,
+        heat: L.heat, dots: L.dots, scale: L.scale, ovl: L.ovl, visible: L.visible
+      })),
+      layersTouched: state.layersTouched,
+      ui: { radius: $('#radius').value, opacity: $('#opacity').value, basemap: $('#basemap').value },
+      tab: tabBtn ? tabBtn.dataset.tab : null,
+      view, pinnedPin: state.pinnedPin
+    };
+  }
+
+  function saveSettings() {
+    if (!session.ready || !session.fileName || !state.datasets.length) return;
+    try { localStorage.setItem(SESSION_KEY, JSON.stringify(snapshot())); }
+    catch (e) { console.warn('Could not save session settings:', e); }
+  }
+  const saveSettingsSoon = debounce(saveSettings, 400);
+
+  function applyRestoreView() {
+    const v = state.restoreView;
+    if (!state.map || !v || !isFinite(v.lat) || !isFinite(v.lng)) return;
+    state.restoreView = null;
+    state.map.setCenter({ lat: v.lat, lng: v.lng });
+    if (isFinite(v.zoom)) state.map.setZoom(v.zoom);
+  }
+
+  function applySettings(s) {
+    const byName = n => state.datasets.find(d => d.name === n) || null;
+    (s.datasets || []).forEach(sd => {
+      const d = byName(sd.name); if (!d) return;
+      if (sd.pinCol && d.cols.includes(sd.pinCol) && sd.pinCol !== d.pinCol) { setPinCol(d, sd.pinCol); analyze(d); }
+      d.pinManual = !!sd.pinManual;
+      for (const [col, sf] of Object.entries(sd.filters || {})) {
+        const f = d.filters[col];
+        if (!f || f.type !== sf.type) continue;
+        if (f.type === 'cat') (sf.off || []).forEach(v => f.sel.delete(v));
+        else if (Array.isArray(sf.ranges) && sf.ranges.length) {
+          f.ranges = sf.ranges.map(r => ({ a: String(r.a == null ? '' : r.a), b: String(r.b == null ? '' : r.b) }));
+          compileConds(f);
+        }
+      }
+      if (d.slicerEl) { d.slicerEl.remove(); d.slicerEl = null; }
+      d.infoFields = (sd.infoFields || []).filter(f => d.colType[f.col]).map(f => ({ col: f.col, agg: f.agg }));
+    });
+
+    const act = byName(s.activeName);
+    if (act) { state.active = act; state.activeTouched = true; }
+    const fs = byName(s.filterSheetName);
+    if (fs) state.filterSheetId = fs.id;
+    state.pivotSheet = null; state.pivotCol = null;
+    if (s.pivot) {
+      const pd = byName(s.pivot.sheet);
+      if (pd && pd.cols.includes(s.pivot.col)) { state.pivotSheet = pd.id; state.pivotCol = s.pivot.col; }
+    }
+
+    if (Array.isArray(s.layers) && s.layers.length) {
+      const pick = (v, ok, dflt) => ok ? v : dflt;
+      state.layers = s.layers.map(l => {
+        const d = byName(l.dsName) || state.datasets[0];
+        return newLayer({
+          ds: d.id,
+          measure: (l.measure === '__count' || d.cols.includes(l.measure)) ? l.measure : '__count',
+          agg: pick(l.agg, ['sum', 'avg', 'max'].includes(l.agg), 'sum'),
+          ramp: pick(l.ramp, !!RAMPS[l.ramp], 'warm'),
+          shape: pick(l.shape, SHAPES.includes(l.shape), 'circle'),
+          heat: l.heat !== false,
+          dots: pick(l.dots, ['ring', 'fill', 'off'].includes(l.dots), 'ring'),
+          scale: pick(l.scale, ['linear', 'sqrt', 'log'].includes(l.scale), 'linear'),
+          ovl: pick(l.ovl, ['max', 'sum'].includes(l.ovl), 'max'),
+          visible: l.visible !== false
+        });
+      });
+      state.layersTouched = !!s.layersTouched;
+    }
+
+    const ui = s.ui || {};
+    if (ui.radius != null) { $('#radius').value = ui.radius; $('#oRadius').textContent = (+$('#radius').value) + ' km'; }
+    if (ui.opacity != null) { $('#opacity').value = ui.opacity; $('#oOpacity').textContent = $('#opacity').value; }
+    if (ui.basemap && [...$('#basemap').options].some(o => o.value === ui.basemap)) { $('#basemap').value = ui.basemap; applyBasemap(); }
+    if (s.tab) { const b = document.querySelector('.tab-btn[data-tab="' + s.tab + '"]'); if (b) b.click(); }
+
+    if (s.view) { state.needFit = false; state.restoreView = s.view; applyRestoreView(); }
+    state.pinnedPin = s.pinnedPin || null;
+
+    syncDataControls(); showSlicers(); renderLayerUI(); renderInfoUI(); refreshData();
+  }
+
+  async function clearSession() {
+    try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+    try { await idb.del('file'); } catch (e) {}
+  }
+
+  // Any change in the page (inputs, selects, buttons, map clicks) schedules a save.
+  ['input', 'change', 'click'].forEach(ev => document.addEventListener(ev, saveSettingsSoon, true));
+  window.addEventListener('pagehide', saveSettings);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveSettings(); });
+
+  $('#clearSession').onclick = async () => {
+    if (!confirm('Forget the saved file and all settings, and start fresh?')) return;
+    session.ready = false;
+    await clearSession();
+    location.reload();
+  };
+
+  async function restoreSession() {
+    let saved = null;
+    try { saved = await idb.get('file'); } catch (e) { console.warn('Saved session unavailable:', e); }
+    const s = readSettings();
+    let loaded = false;
+    if (saved && saved.buf) {
+      try {
+        ingestSheets(sheetsFromBuffer(saved.buf));
+        session.fileName = saved.name;
+        loaded = true;
+      } catch (e) { console.warn('Could not restore saved file:', e); }
+    } else if (CFG.DATA_FILE) {
+      try { ingestSheets(sheetsFromBuffer(await fetchBuffer(CFG.DATA_FILE))); session.fileName = CFG.DATA_FILE; loaded = true; }
+      catch (e) { setStatus('#dataStatus', 'Could not auto-load ' + CFG.DATA_FILE, 'err'); }
+    }
+    if (loaded && s && s.fileName === session.fileName) {
+      try { applySettings(s); } catch (e) { console.warn('Could not apply saved settings:', e); }
+    }
+    if (loaded && saved && saved.buf) {
+      const when = saved.savedAt ? new Date(saved.savedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }) : '';
+      setStatus('#dataStatus', 'Restored ' + saved.name + ' from your last session' + (when ? ' (uploaded ' + when + ')' : '') + '.', 'ok');
+    }
+    $('#clearSession').style.display = (saved && saved.buf) ? '' : 'none';
+    session.ready = true;
+  }
+
   async function boot() {
     const key = CFG.GOOGLE_MAPS_API_KEY;
     if (key && !/PASTE|YOUR/i.test(key)) { $('#key').value = key; startMap(); }
@@ -1229,10 +1541,7 @@
       $('#setupDrawer').classList.add('open');
     }
 
-    if (CFG.DATA_FILE) {
-      try { ingestSheets(sheetsFromBuffer(await fetchBuffer(CFG.DATA_FILE))); }
-      catch (e) { setStatus('#dataStatus', 'Could not auto-load ' + CFG.DATA_FILE, 'err'); }
-    }
+    await restoreSession();
   }
   boot();
 })();
